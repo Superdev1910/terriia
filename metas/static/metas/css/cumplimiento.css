@@ -19,3 +19,8 @@
 .grafico-rejilla .grafico-tarjeta { margin-bottom: 0; }
 .grafico-tarjeta h3 { margin: 0 0 .5rem; font-size: 1rem; color: #7f1414; }
 .grafico-caja { position: relative; height: 260px; }
+
+.grafico-caja[hidden], .grafico-vacio[hidden] { display: none; }
+.grafico-vacio { margin: 0; padding: 1.5rem 1rem; text-align: center; color: var(--gris-700); background: var(--gris-50); border: 1px dashed var(--gris-300); border-radius: 6px; }
+.actualizado { margin: .5rem 0 0; color: var(--gris-700); font-size: .85rem; min-height: 1.2em; }
+@media (max-width: 575px) { .grafico-caja { height: 300px; } .grafico-tarjeta { padding: .6rem .6rem; } }

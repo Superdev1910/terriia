@@ -124,6 +124,19 @@ class PantallasCumplimientoTests(TestCase):
             )
         }
 
+    def test_pantallas_de_cumplimiento_incluyen_el_tema_de_graficos(self):
+        for rol, nombre in (
+            (Rol.ADMINISTRADOR, "metas_cumplimiento_delegacion"),
+            (Rol.FUNCIONARIO, "metas_mi_cumplimiento"),
+        ):
+            self.entrar(rol)
+            r = self.client.get(reverse(nombre))
+            self.assertContains(r, "metas/js/graficos_tema.js")
+            contenido = r.content.decode()
+            self.assertLess(
+                contenido.index("graficos_tema.js"), contenido.index("metas/js/cumplimiento.js")
+            )
+
     def test_cumplimiento_delegacion_por_rol(self):
         for rol in self.usuarios:
             self.entrar(rol)
