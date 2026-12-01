@@ -6,6 +6,7 @@
   const $ = (id) => document.getElementById(id);
   const URL_ACT = '/api/actividades/';
   const TAM_PAGINA = 20;
+  const MSJ_APROBAR_SIN_CIERRE = 'Requiere verificación de cierre conforme antes de aprobar.';
   const estado = { pagina: 1 };
   let filas = [];
 
@@ -69,8 +70,13 @@
       ? `<ol class="historial">${historial.map((h) => `<li>${esc(fechaTexto(h.fecha))} · ${esc(h.usuario_nombre)}: ${esc(h.estado_anterior)} → <strong>${esc(h.estado_nuevo)}</strong>${h.observacion ? `<br><em>${esc(h.observacion)}</em>` : ''}</li>`).join('')}</ol>`
       : '<p class="subtitulo">Sin movimientos.</p>';
     const puede = r.estado_verificacion === 'pendiente';
+    const tubo = r.requiere_terreno || r.ingreso_a_tubo;
+    const sinCierre = tubo && (r.terreno_cierre !== 'conforme' || r.estado !== 'Realizado');
+    const botonAprobar = sinCierre
+      ? `<button type="button" class="btn btn-primario" data-accion="aprobar" disabled title="${esc(MSJ_APROBAR_SIN_CIERRE)}"><i class="bi bi-check-lg"></i> Aprobar</button>`
+      : '<button type="button" class="btn btn-primario" data-accion="aprobar"><i class="bi bi-check-lg"></i> Aprobar</button>';
     const botones = puede ? `<div class="acciones-ficha">
-        <button type="button" class="btn btn-primario" data-accion="aprobar"><i class="bi bi-check-lg"></i> Aprobar</button>
+        ${botonAprobar}
         <button type="button" class="btn btn-borde" data-accion="antecedentes"><i class="bi bi-question-circle"></i> Pedir antecedentes</button>
         <button type="button" class="btn btn-borde" data-accion="rechazar"><i class="bi bi-x-lg"></i> Rechazar</button></div>`
       : '<p class="aviso-cascada">Esta actividad ya no admite cambios de verificación.</p>';
