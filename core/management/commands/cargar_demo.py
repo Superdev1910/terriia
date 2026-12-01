@@ -3,19 +3,26 @@
 Uso: definir DEMO_CLAVE en el entorno (.env) y ejecutar `python manage.py cargar_demo`.
 Es idempotente (get_or_create sobre claves naturales), nunca cambia la clave de un usuario
 existente y solo toca datos demo: correos @terriia.test, funcionarios DEMO-* y delegaciones DEMO*.
+
+Con `--completo` carga además 6 delegaciones con el trimestre 01-07-2026 a 30-09-2026 (cargos,
+ítems, metas, juntas, vecinos y actividades de la Matriz SGR; ver core/management/commands/
+_demo_completo.py y docs/datos-semilla-matriz-sgr.md). `--borrar` (alias `--reset`) borra todo
+lo demo, básico y completo, y vuelve a cargar. Solo para SQLite local o ambientes de demo.
 """
 
 import os
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import ProtectedError
 from django.utils import timezone
 
-from atenciones import reglas
+from atenciones import evidencias, reglas
 from atenciones.models import (
     Actividad,
     ActividadHistorial,
@@ -23,7 +30,11 @@ from atenciones.models import (
     ContadorCodigoActividad,
     Evidencia,
     HistorialVerificacion,
+    SubAtencion,
+    TipoAtencion,
+    VisitaTerreno,
 )
+from core.management.commands import _demo_completo as completo
 from core.models import Auditoria, Rol
 from core.validators import calcular_dv
 from metas.models import (
@@ -36,7 +47,7 @@ from metas.models import (
 )
 from organizacion.models import Area, Cargo, Delegacion
 from personas.models import Funcionario, Usuario
-from territorio.models import Territorio, Vecino
+from territorio.models import JuntaVecinos, MiembroJunta, Territorio, Vecino
 
 DOMINIO = "@terriia.test"
 PREFIJO_FUNCIONARIO = "DEMO-"
@@ -152,20 +163,31 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument(
             "--borrar",
+            "--reset",
+            dest="borrar",
             action="store_true",
             help="Borra los datos demo (@terriia.test, DEMO-*, DEMO*) antes de cargarlos.",
+        )
+        parser.add_argument(
+            "--completo",
+            action="store_true",
+            help="Además de los datos básicos, carga 6 delegaciones con un trimestre completo "
+            "(cargos, metas, juntas, vecinos y ~60 actividades por delegación).",
         )
 
     def handle(self, *args, **opciones):
         clave = self._leer_clave()
         self.resumen = Resumen()
         self.hoy = timezone.localdate()
+        self.completo = opciones["completo"]
         try:
             with transaction.atomic():
                 if opciones["borrar"]:
                     self._borrar()
                     self.stdout.write("Datos demo anteriores borrados.")
                 self._cargar(clave)
+                if self.completo:
+                    self._cargar_completo(clave)
         except ProtectedError as error:
             raise CommandError(
                 "No se pudo borrar: hay datos no demo que dependen de los datos demo "
@@ -254,24 +276,34 @@ class Command(BaseCommand):
     def _usuarios(self, clave, delegaciones, funcionarios):
         usuarios = {}
         for nombre_rol, local, cuerpo, idx, ficha in USUARIOS:
-            email = f"{local}{DOMINIO}"
-            usuario = Usuario.objects.filter(email=email).first()
-            if usuario:
-                self.resumen.anotar("Usuarios", False)
-            else:
-                while Usuario.objects.filter(rut=rut(cuerpo)).exists():
-                    cuerpo += 100  # RUT ocupado por otro usuario: se usa el siguiente libre
-                usuario = Usuario.objects.create_user(
-                    email=email,
-                    rut=rut(cuerpo),
-                    password=clave,
-                    rol=Rol.objects.get(nombre=nombre_rol),
-                    funcionario=funcionarios[ficha] if ficha else None,
-                    delegacion=delegaciones[idx] if idx is not None else None,
-                )
-                self.resumen.anotar("Usuarios", True)
-            usuarios[local] = usuario
+            usuarios[local] = self._usuario(
+                clave,
+                nombre_rol,
+                local,
+                cuerpo,
+                funcionarios[ficha] if ficha else None,
+                delegaciones[idx] if idx is not None else None,
+            )
         return usuarios
+
+    def _usuario(self, clave, nombre_rol, local, cuerpo, funcionario, delegacion):
+        email = f"{local}{DOMINIO}"
+        usuario = Usuario.objects.filter(email=email).first()
+        if usuario:
+            self.resumen.anotar("Usuarios", False)
+        else:
+            while Usuario.objects.filter(rut=rut(cuerpo)).exists():
+                cuerpo += 100  # RUT ocupado por otro usuario: se usa el siguiente libre
+            usuario = Usuario.objects.create_user(
+                email=email,
+                rut=rut(cuerpo),
+                password=clave,
+                rol=Rol.objects.get(nombre=nombre_rol),
+                funcionario=funcionario,
+                delegacion=delegacion,
+            )
+            self.resumen.anotar("Usuarios", True)
+        return usuario
 
     def _periodo(self):
         periodo = Periodo.objects.filter(estado=Periodo.VIGENTE).order_by("-fecha_inicio").first()
@@ -412,6 +444,425 @@ class Command(BaseCommand):
             {"usuario_autoriza": autoriza},
         )
 
+    # --- carga completa (--completo) -------------------------------------------------------
+    def _validado(self, nombre, modelo, buscar, defaults=None):
+        """Como get_or_create, pero valida con full_clean() antes de guardar (sin bulk_create)."""
+        objeto = modelo.objects.filter(**buscar).first()
+        if objeto is not None:
+            self.resumen.anotar(nombre, False)
+            return objeto
+        objeto = modelo(**buscar, **(defaults or {}))
+        objeto.full_clean()
+        objeto.save()
+        self.resumen.anotar(nombre, True)
+        return objeto
+
+    def _cargar_completo(self, clave):
+        if self.hoy <= completo.PERIODO_TERMINO:
+            raise CommandError(
+                "--completo carga un trimestre ya terminado "
+                f"({completo.PERIODO_TERMINO:%d-%m-%Y}); la fecha de hoy es anterior."
+            )
+        periodo = self._periodo_completo()
+        catalogo = self._catalogo_social()
+        items = self._cargos_e_items_completos()
+        for plan in completo.armar_plan():
+            self._delegacion_completa(plan, periodo, catalogo, items, clave)
+
+    def _periodo_completo(self):
+        buscar = {
+            "fecha_inicio": completo.PERIODO_INICIO,
+            "fecha_termino": completo.PERIODO_TERMINO,
+        }
+        # Cerrado: ya terminó y solo puede haber un período vigente (el del modo básico).
+        return self._validado(
+            "Períodos",
+            Periodo,
+            buscar,
+            {
+                "dias_computables": completo.DIAS_PERIODO,
+                "estado": Periodo.CERRADO,
+                "version_parametros": completo.VERSION_PERIODO,
+            },
+        )
+
+    def _catalogo_social(self):
+        """Tipos y sub atenciones del área Social; si ya existen con ese nombre se reutilizan."""
+        catalogo = []
+        for nombre_tipo, subs in completo.CATALOGO_SOCIAL:
+            tipo = TipoAtencion.objects.filter(area=Area.SOCIAL, nombre__iexact=nombre_tipo).first()
+            if tipo is None:
+                tipo = self._validado(
+                    "Tipos de atención", TipoAtencion, {"area": Area.SOCIAL, "nombre": nombre_tipo}
+                )
+            else:
+                self.resumen.anotar("Tipos de atención", False)
+            sub_atenciones = []
+            for nombre_sub in subs:
+                sub = SubAtencion.objects.filter(tipo_atencion=tipo, nombre__iexact=nombre_sub)
+                if sub.exists():
+                    self.resumen.anotar("Sub atenciones", False)
+                    sub_atenciones.append(sub.first())
+                else:
+                    sub_atenciones.append(
+                        self._validado(
+                            "Sub atenciones",
+                            SubAtencion,
+                            {"tipo_atencion": tipo, "nombre": nombre_sub},
+                        )
+                    )
+            catalogo.append((tipo, sub_atenciones))
+        return catalogo
+
+    def _cargos_e_items_completos(self):
+        self.cargos_completos, items = {}, {}
+        for nombre_cargo, filas in completo.CARGOS.items():
+            cargo = self._validado("Cargos", Cargo, {"nombre": nombre_cargo, "area": None})
+            self.cargos_completos[nombre_cargo] = cargo
+            items[nombre_cargo] = [
+                self._validado(
+                    "Ítems",
+                    Item,
+                    {"cargo": cargo, "nombre": fila[0]},
+                    {"ponderador": ponderador, "tipo_meta": Item.CONTEO},
+                )
+                for fila, ponderador in zip(filas, completo.ponderadores(nombre_cargo))
+            ]
+        return items
+
+    def _delegacion_completa(self, plan, periodo, catalogo, items, clave):
+        delegacion = Delegacion.objects.filter(codigo=plan.codigo).first()
+        creada = delegacion is None
+        if creada:
+            delegacion = Delegacion(codigo=plan.codigo, nombre=plan.nombre)
+            delegacion.full_clean()
+            delegacion.save()  # al crearla nacen sus 4 áreas (HU17)
+        for _ in Area.NOMBRES:
+            self.resumen.anotar("Áreas", creada)
+        self.resumen.anotar("Delegaciones", creada)
+        areas = {a.nombre: a for a in delegacion.areas.all()}
+        territorios = [
+            self._validado("Territorios", Territorio, {"delegacion": delegacion, "nombre": nombre})
+            for nombre in plan.territorios
+        ]
+        funcionarios, usuarios = {}, {}
+        for ident, nombre, local, cuerpo, cargo in plan.fichas:
+            ficha_cargo = self.cargos_completos[cargo]
+            funcionario = self._validado(
+                "Funcionarios",
+                Funcionario,
+                {"identificador_inst": ident},
+                {"nombre": nombre, "cargo": ficha_cargo, "delegacion": delegacion},
+            )
+            if funcionario.cargo_id != ficha_cargo.pk or funcionario.delegacion_id != delegacion.pk:
+                raise CommandError(
+                    f"El funcionario {ident} ya existe con otro cargo o delegación. "
+                    "Ejecuta cargar_demo --borrar para recrear los datos demo."
+                )
+            funcionarios[ident] = funcionario
+            usuarios[ident] = self._usuario(
+                clave, Rol.FUNCIONARIO, f"{local}.{plan.slug}.demo", cuerpo, funcionario, delegacion
+            )
+        delegado = self._usuario(
+            clave,
+            Rol.DELEGADO_TERRITORIAL,
+            f"delegado.{plan.slug}.demo",
+            plan.delegado[1],
+            None,
+            delegacion,
+        )
+        encargado = self._usuario(
+            clave,
+            Rol.ENCARGADO_AREA,
+            f"encargado.{plan.slug}.demo",
+            plan.encargado[1],
+            None,
+            delegacion,
+        )
+        self._metas_completas(plan, periodo, delegacion, funcionarios, items)
+        vecinos = self._vecinos_completos(plan)
+        self._juntas_completas(plan, territorios, vecinos)
+        contexto = {
+            "areas": areas,
+            "territorios": territorios,
+            "funcionarios": funcionarios,
+            "usuarios": usuarios,
+            "verificadores": {"delegado": delegado, "encargado": encargado},
+            "items": items,
+            "vecinos": vecinos,
+            "catalogo": catalogo,
+        }
+        for registro in plan.registros:
+            self._registro_completo(registro, contexto)
+
+    def _metas_completas(self, plan, periodo, delegacion, funcionarios, items):
+        for ident, _nombre, _local, _cuerpo, cargo in plan.fichas:
+            filas = completo.CARGOS[cargo]
+            for item, (_n, _peso, meta_doc, meta_demo) in zip(items[cargo], filas):
+                # Meta de la delegación: la del doc; meta individual: reducida para la demo.
+                meta_delegacion = self._validado(
+                    "Metas de delegación",
+                    MetaDelegacion,
+                    {"item": item, "delegacion": delegacion, "periodo": periodo},
+                    {"valor_objetivo_total": Decimal(meta_doc)},
+                )
+                self._validado(
+                    "Metas individuales",
+                    MetaIndividual,
+                    {"meta_delegacion": meta_delegacion, "funcionario": funcionarios[ident]},
+                    {"valor_objetivo": Decimal(meta_demo), "unidad": "actividades"},
+                )
+
+    def _vecinos_completos(self, plan):
+        return [
+            self._validado(
+                "Vecinos",
+                Vecino,
+                {"rut": rut(cuerpo)},
+                {
+                    "nombres": nombres,
+                    "apellidos": apellidos,
+                    "telefono": telefono,
+                    "direccion": direccion,
+                },
+            )
+            for cuerpo, nombres, apellidos, telefono, direccion in plan.vecinos
+        ]
+
+    def _juntas_completas(self, plan, territorios, vecinos):
+        juntas = []
+        for numero, nombre, i_territorio, presidente, telefono in plan.juntas:
+            juntas.append(
+                self._validado(
+                    "Juntas de vecinos",
+                    JuntaVecinos,
+                    {"numero_registro": numero},
+                    {
+                        "territorio": territorios[i_territorio],
+                        "nombre": nombre,
+                        "presidente": presidente,
+                        "telefono": telefono,
+                        "direccion": f"Sede social, {territorios[i_territorio].nombre}",
+                    },
+                )
+            )
+        for i_junta, i_vecino, cargo in plan.miembros:
+            self._validado(
+                "Miembros de juntas",
+                MiembroJunta,
+                {"junta": juntas[i_junta], "vecino": vecinos[i_vecino]},
+                {"cargo": cargo, "fecha_ingreso": date(2025, 3, 15)},
+            )
+
+    @staticmethod
+    def _aware(momento):
+        return timezone.make_aware(momento) if timezone.is_naive(momento) else momento
+
+    @staticmethod
+    def _fijar(objeto, **campos):
+        """Fija campos auto_now_add (fecha de registro, de verificación, etc.) con la fecha demo."""
+        type(objeto).objects.filter(pk=objeto.pk).update(**campos)
+
+    def _registro_completo(self, registro, contexto):
+        funcionario = contexto["funcionarios"][registro.ident]
+        marcador = f"[demo {registro.ident} n.° {registro.numero}]"
+        if Actividad.objects.filter(funcionario=funcionario, descripcion__endswith=marcador):
+            self.resumen.anotar("Actividades", False)
+            return
+        cargo = funcionario.cargo.nombre
+        item = contexto["items"][cargo][registro.item]
+        vecino = contexto["vecinos"][registro.vecino] if registro.vecino is not None else None
+        area = contexto["areas"][completo.AREA_DEL_CARGO[cargo]]
+        territorio = contexto["territorios"][registro.territorio]
+        tipo = sub = None
+        if registro.atencion:
+            tipo, subs = contexto["catalogo"][registro.atencion[0]]
+            sub = subs[registro.atencion[1]]
+        try:
+            reglas.validar_consistencia(
+                funcionario, item, area, territorio, vecino, tipo_atencion=tipo, sub_atencion=sub
+            )
+        except ValidationError as error:
+            raise CommandError(
+                f"Los datos existentes chocan con los demo ({error.message_dict}). "
+                "Ejecuta cargar_demo --borrar para recrearlos."
+            )
+        autor = contexto["usuarios"][registro.ident]
+        verificador = contexto["verificadores"][registro.verificador]
+        delegado = contexto["verificadores"]["delegado"]
+        inicio = self._aware(registro.fecha)
+        datos = {}
+        if registro.tubo:
+            datos = {
+                "ingreso_a_tubo": True,
+                "responsable": funcionario,
+                "fecha_compromiso": inicio.date() + timedelta(days=registro.dias[3]),
+            }
+        if registro.desde_delegado:
+            datos.update(
+                origen=Actividad.ORIGEN_DELEGADO,
+                delegado_solicitante=delegado,
+                prioridad=("alta", "media", "baja")[registro.numero % 3],
+            )
+        actividad = Actividad(
+            tipo_registro=registro.tipo_registro,
+            funcionario=funcionario,
+            item=item,
+            vecino=vecino,
+            territorio=territorio,
+            area=area,
+            tipo_atencion=tipo,
+            sub_atencion=sub,
+            fecha=inicio,
+            descripcion=f"{registro.descripcion} {marcador}",
+            accion=registro.accion,
+            contacto=f"{vecino.nombres} {vecino.apellidos}" if vecino else "",
+            telefono=vecino.telefono if vecino else "",
+            **datos,
+        )
+        actividad.pondera, actividad.motivo_no_pondera = reglas.calcular_ponderacion(
+            vecino=vecino, contacto=actividad.contacto, telefono=actividad.telefono
+        )
+        # No se llama a full_clean() completo: Actividad.clean() rechaza fechas de semanas ya
+        # cerradas y estas son históricas. Se validan los campos y la consistencia (arriba).
+        actividad.clean_fields()
+        actividad.save()
+        self._fijar(actividad, fecha_registro=inicio + timedelta(minutes=3))
+        self.resumen.anotar("Actividades", True)
+        if registro.evidencia:
+            self._evidencia(actividad, autor, inicio + timedelta(minutes=10))
+        ultimo = inicio
+        if registro.tubo:
+            ultimo = self._seguimiento_tubo(actividad, registro, autor, verificador)
+        if registro.desde_delegado:
+            Comentario.objects.create(
+                actividad=actividad,
+                usuario=delegado,
+                texto="Priorizar esta solicitud con el área de apoyo (dato demo).",
+                fecha=inicio + timedelta(minutes=30),
+            )
+            self.resumen.anotar("Comentarios", True)
+        self._verificar(actividad, registro, autor, verificador, ultimo)
+
+    def _evidencia(self, actividad, autor, cuando):
+        archivo = ContentFile(completo.PNG_MINIMO, name="evidencia-demo.png")
+        tipo, _extension = evidencias.validar_archivo(archivo)
+        evidencia = Evidencia(
+            actividad=actividad,
+            autor=autor,
+            archivo=archivo,
+            nombre_original="evidencia-demo.png",
+            tipo_contenido=tipo,
+            tamano=archivo.size,
+            tiene_imagen=True,
+        )
+        evidencia.save()
+        self._fijar(evidencia, fecha=cuando)
+        self.resumen.anotar("Evidencias", True)
+
+    def _seguimiento_tubo(self, actividad, registro, autor, verificador):
+        """Visitas a terreno y cambios de estado coherentes con atenciones/terreno.py.
+
+        Devuelve el instante del último cambio (la verificación va después)."""
+        d_inicial, d_proceso, d_cierre = registro.dias[:3]
+        inicio = actividad.fecha
+
+        def historial(campo, anterior, nuevo, usuario, cuando):
+            ActividadHistorial.objects.create(
+                actividad=actividad,
+                campo=campo,
+                valor_anterior=anterior,
+                valor_nuevo=nuevo,
+                usuario=usuario,
+                fecha_cambio=cuando,
+            )
+
+        def visita(tipo, observacion, cuando):
+            hecha = VisitaTerreno(
+                actividad=actividad,
+                tipo=tipo,
+                resultado=VisitaTerreno.CONFORME,
+                observacion=observacion,
+                usuario=verificador,
+                latitud=Decimal("-29.900000") - Decimal(registro.numero) / 1000,
+                longitud=Decimal("-71.250000") - Decimal(registro.numero) / 2000,
+            )
+            hecha.full_clean()
+            hecha.save()
+            self._fijar(hecha, fecha=cuando)
+            historial(
+                ActividadHistorial.VISITA_TERRENO,
+                None,
+                f"{hecha.get_tipo_display()}: {hecha.get_resultado_display()}",
+                verificador,
+                cuando,
+            )
+            self.resumen.anotar("Visitas a terreno", True)
+
+        estado, momento = Actividad.INGRESADO, inicio
+
+        def cambiar(nuevo, cuando):
+            nonlocal estado, momento
+            historial(ActividadHistorial.ESTADO, estado, nuevo, autor, cuando)
+            estado, momento = nuevo, cuando
+
+        momento = inicio + timedelta(days=d_inicial, hours=1)
+        visita(VisitaTerreno.INICIAL, "Se verifica la solicitud en terreno (dato demo).", momento)
+        if registro.tubo == Actividad.PENDIENTE or registro.via_pendiente:
+            cambiar(Actividad.PENDIENTE, momento + timedelta(minutes=30))
+        if registro.tubo in (Actividad.EN_PROCESO, Actividad.REALIZADO):
+            cambiar(Actividad.EN_PROCESO, momento + timedelta(days=d_proceso))
+        if registro.tubo == Actividad.REALIZADO:
+            visita(
+                VisitaTerreno.CIERRE,
+                "Servicio terminado y verificado en terreno (dato demo).",
+                momento + timedelta(days=d_cierre),
+            )
+            cambiar(Actividad.REALIZADO, momento + timedelta(days=d_cierre, hours=1))
+        actividad.estado = estado
+        actividad.fecha_estado = momento
+        actividad.usuario_cambio = autor
+        if estado != Actividad.REALIZADO:
+            # El compromiso ya venció (el trimestre terminó): se deja el motivo del atraso.
+            actividad.motivo_atraso = "Falta respuesta del área de apoyo (dato demo)."
+            vencimiento = self._aware(
+                datetime.combine(actividad.fecha_compromiso + timedelta(days=1), time(9, 0))
+            )
+            historial(
+                ActividadHistorial.MOTIVO_ATRASO,
+                None,
+                actividad.motivo_atraso,
+                autor,
+                max(vencimiento, momento + timedelta(hours=1)),
+            )
+        actividad.save()
+        self.resumen.anotar("Solicitudes del Tubo", True)
+        return momento
+
+    def _verificar(self, actividad, registro, autor, verificador, ultimo):
+        """Historial de verificación (siempre por un usuario distinto del autor) y estado final."""
+        if registro.verif == P:
+            return
+        cuando = ultimo + timedelta(days=registro.dias[4], hours=2)
+
+        def cambio(usuario, anterior, nuevo, observacion, momento):
+            historial = HistorialVerificacion.objects.create(
+                actividad=actividad,
+                usuario=usuario,
+                estado_anterior=anterior,
+                estado_nuevo=nuevo,
+                observacion=observacion,
+            )
+            self._fijar(historial, fecha=momento)
+
+        if registro.pasa_por_antecedentes:
+            cambio(verificador, P, N, completo.OBS_VERIFICACION[N], cuando)
+            cambio(autor, N, P, "Corregida por el autor.", cuando + timedelta(days=1))
+            cuando += timedelta(days=2)
+        cambio(verificador, P, registro.verif, completo.OBS_VERIFICACION[registro.verif], cuando)
+        actividad.estado_verificacion = registro.verif
+        actividad.save()
+
     # --- borrar ----------------------------------------------------------------------------
     def _borrar(self):
         """Borra solo lo demo y lo que cuelga de ello. Si algo no demo depende, falla y revierte."""
@@ -421,7 +872,15 @@ class Command(BaseCommand):
         )
         delegaciones = Delegacion.objects.filter(codigo__startswith=PREFIJO_DELEGACION)
         actividades = Actividad.objects.filter(funcionario__in=funcionarios)
-        for modelo in (Comentario, HistorialVerificacion, ActividadHistorial, Evidencia):
+        for evidencia in Evidencia.objects.filter(actividad__in=actividades):
+            evidencia.archivo.delete(save=False)  # borra también el archivo del disco
+        for modelo in (
+            Comentario,
+            HistorialVerificacion,
+            ActividadHistorial,
+            VisitaTerreno,
+            Evidencia,
+        ):
             modelo.objects.filter(actividad__in=actividades).delete()
         actividades.delete()
         ContadorCodigoActividad.objects.filter(delegacion__in=delegaciones).delete()
@@ -434,18 +893,30 @@ class Command(BaseCommand):
         Auditoria.objects.filter(usuario__in=usuarios).delete()
         usuarios.delete()
         funcionarios.delete()
+        territorios = Territorio.objects.filter(delegacion__in=delegaciones)
+        MiembroJunta.objects.filter(junta__territorio__in=territorios).delete()
+        JuntaVecinos.objects.filter(territorio__in=territorios).delete()
         total_vecinos = sum(len(grupo) for grupo in VECINOS)
         ruts = [rut(CUERPO_VECINO + i) for i in range(total_vecinos)]
-        Vecino.objects.filter(rut__in=ruts, actividades__isnull=True).delete()
-        Item.objects.filter(
-            cargo__nombre__in=list(CARGOS), metas_delegacion__isnull=True, actividades__isnull=True
+        ruts += [
+            rut(completo.CUERPO_VECINO + i)
+            for i in range(len(completo.DELEGACIONES) * completo.VECINOS_POR_DELEGACION)
+        ]
+        Vecino.objects.filter(
+            rut__in=ruts, actividades__isnull=True, membresias__isnull=True
         ).delete()
-        Cargo.objects.filter(nombre__in=list(CARGOS), items__isnull=True).delete()
-        Territorio.objects.filter(delegacion__in=delegaciones).delete()
+        cargos = list(CARGOS) + list(completo.CARGOS)
+        Item.objects.filter(
+            cargo__nombre__in=cargos, metas_delegacion__isnull=True, actividades__isnull=True
+        ).delete()
+        Cargo.objects.filter(nombre__in=cargos, items__isnull=True).delete()
+        territorios.delete()
         Area.objects.filter(delegacion__in=delegaciones).delete()
         delegaciones.delete()
         Periodo.objects.filter(
-            pk__in=periodos, version_parametros=VERSION_PERIODO, metas_delegacion__isnull=True
+            pk__in=periodos,
+            version_parametros__in=[VERSION_PERIODO, completo.VERSION_PERIODO],
+            metas_delegacion__isnull=True,
         ).delete()
 
     # --- salida ----------------------------------------------------------------------------
@@ -460,4 +931,11 @@ class Command(BaseCommand):
             creadas = self.resumen.creados.get(nombre, 0)
             existentes = self.resumen.existentes.get(nombre, 0)
             escribir(f"  {nombre}: {creadas} creadas, {existentes} ya existían")
+        if self.completo:
+            escribir("Carga completa (--completo), por cada una de las 6 delegaciones demo:")
+            escribir(f"  delegado.<delegación>.demo{DOMINIO}  ->  {Rol.DELEGADO_TERRITORIAL}")
+            escribir(f"  encargado.<delegación>.demo{DOMINIO}  ->  {Rol.ENCARGADO_AREA}")
+            escribir(f"  <cargo>.<delegación>.demo{DOMINIO}  ->  {Rol.FUNCIONARIO}")
+            escribir("  (<cargo>: apoyo, territorial1-2, gestor1-2, planificacion, diserco)")
+            escribir("  (<delegación>: " + ", ".join(d[2] for d in completo.DELEGACIONES) + ")")
         escribir("La clave de todos los usuarios demo es la que está en DEMO_CLAVE.")
