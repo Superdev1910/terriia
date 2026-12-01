@@ -3,6 +3,8 @@
 Estados: pendiente -> aprobada | rechazada | antecedentes; antecedentes -> pendiente cuando el
 autor edita. Aprobada y rechazada son finales. Las funciones lanzan excepciones de DRF
 (403 / 409 / 400) para que la API responda sin código extra.
+Una actividad del Tubo (`ingreso_a_tubo`) solo se aprueba con la verificación de cierre
+conforme y en estado Realizado; rechazar y pedir antecedentes siempre se permiten.
 """
 
 from django.db import transaction
@@ -23,6 +25,7 @@ ANTECEDENTES = Actividad.VERIF_ANTECEDENTES
 TRANSICIONES = {PENDIENTE: {APROBADA, RECHAZADA, ANTECEDENTES}}
 ESTADOS_EDITABLES = (PENDIENTE, ANTECEDENTES)
 EXIGEN_OBSERVACION = (RECHAZADA, ANTECEDENTES)
+MSJ_APROBAR_SIN_CIERRE = "Requiere verificación de cierre conforme antes de aprobar."
 ACCIONES = {
     "aprobar": APROBADA,
     "rechazar": RECHAZADA,
@@ -137,7 +140,11 @@ def _registrar_cambio(usuario, actividad, anterior, nuevo, observacion):
 
 
 def verificar(usuario, actividad, accion, observacion=""):
-    """Aplica una transición de quien verifica. Devuelve la actividad actualizada."""
+    """Aplica una transición de quien verifica. Devuelve la actividad actualizada.
+
+    Aprobar una actividad del Tubo exige cierre conforme y estado Realizado (409 si no)."""
+    from . import terreno  # import local: terreno importa este módulo al cargarse
+
     if not puede_verificar(usuario, actividad):
         raise PermissionDenied("No puedes verificar esta actividad.")
     nuevo = ACCIONES.get(str(accion or "").strip().lower())
@@ -150,6 +157,14 @@ def verificar(usuario, actividad, accion, observacion=""):
         anterior = actividad.estado_verificacion
         if nuevo not in TRANSICIONES.get(anterior, set()):
             raise Conflicto(f"No se puede pasar de {anterior} a {nuevo}.")
+        if (
+            actividad.ingreso_a_tubo
+            and nuevo == APROBADA
+            and not (
+                terreno.tiene_cierre_conforme(actividad) and actividad.estado == Actividad.REALIZADO
+            )
+        ):
+            raise Conflicto(MSJ_APROBAR_SIN_CIERRE)
         if nuevo in EXIGEN_OBSERVACION and not observacion:
             raise ValidationError({"observacion": "La observación es obligatoria."})
         actividad.estado_verificacion = nuevo

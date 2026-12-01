@@ -268,3 +268,45 @@ class DescargaTests(VisitaTerrenoBase):
         with self.settings(EVIDENCIAS_X_ACCEL_PREFIX="/protegido/"):
             r = self.client.get(f"/api/visitas-terreno/{v.pk}/archivo/")
         self.assertEqual(r["X-Accel-Redirect"], f"/protegido/{v.archivo.name}")
+
+
+class AprobarTuboTests(VisitaTerrenoBase):
+    def verificar(self, accion, observacion="", actividad=None):
+        self.client.force_authenticate(self.delegado)
+        return self.client.post(
+            self.url(actividad or self.a, "verificar"),
+            {"accion": accion, "observacion": observacion},
+            format="json",
+        )
+
+    def test_tubo_sin_visitas_no_se_aprueba(self):
+        r = self.verificar("aprobar")
+        self.assertEqual(r.status_code, status.HTTP_409_CONFLICT)
+        self.a.refresh_from_db()
+        self.assertEqual(self.a.estado_verificacion, Actividad.VERIF_PENDIENTE)
+
+    def test_tubo_con_inicial_sin_cierre_no_se_aprueba(self):
+        self.inicial_conforme()
+        self.assertEqual(self.verificar("aprobar").status_code, status.HTTP_409_CONFLICT)
+        self.a.refresh_from_db()
+        self.assertEqual(self.a.estado_verificacion, Actividad.VERIF_PENDIENTE)
+
+    def test_tubo_con_cierre_conforme_y_realizado_se_aprueba(self):
+        self.inicial_conforme()
+        self.estado(self.usuario_ana, "En proceso")
+        self.cierre_conforme()
+        self.estado(self.usuario_ana, "Realizado")
+        r = self.verificar("aprobar")
+        self.assertEqual(r.status_code, status.HTTP_200_OK, r.data)
+        self.a.refresh_from_db()
+        self.assertEqual(self.a.estado_verificacion, Actividad.VERIF_APROBADA)
+
+    def test_tubo_con_inicial_no_conforme_se_puede_rechazar(self):
+        r = self.visita(self.usuario_luis, resultado="no_conforme", observacion="No hay nadie")
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED, r.data)
+        r = self.verificar("rechazar", "No corresponde")
+        self.assertEqual(r.status_code, status.HTTP_200_OK, r.data)
+
+    def test_sin_tubo_se_aprueba_como_antes(self):
+        b = self.crear_actividad()
+        self.assertEqual(self.verificar("aprobar", actividad=b).status_code, status.HTTP_200_OK)
