@@ -219,7 +219,7 @@ class Command(BaseCommand):
         usuarios = self._usuarios(clave, delegaciones, funcionarios)
         periodo = self._periodo()
         self._metas(periodo, delegaciones, funcionarios, items)
-        vecinos = self._vecinos()
+        vecinos = self._vecinos(delegaciones)
         self._actividades(periodo, delegaciones, funcionarios, items, vecinos, usuarios)
         self._felicitacion(funcionarios["DEMO-FUN1"], usuarios["jefe.demo"])
 
@@ -334,22 +334,35 @@ class Command(BaseCommand):
                     {"valor_objetivo": objetivo, "unidad": "actividades"},
                 )
 
-    def _vecinos(self):
+    def _vecinos(self, delegaciones):
         vecinos, cuerpo = [], CUERPO_VECINO
-        for grupo in VECINOS:
+        for grupo, delegacion in zip(VECINOS, delegaciones):
             fila = []
             for nombres, apellidos, telefono in grupo:
-                fila.append(
-                    self._obtener(
-                        "Vecinos",
-                        Vecino,
-                        {"rut": rut(cuerpo)},
-                        {"nombres": nombres, "apellidos": apellidos, "telefono": telefono},
-                    )
+                vecino = self._obtener(
+                    "Vecinos",
+                    Vecino,
+                    {"rut": rut(cuerpo)},
+                    {
+                        "nombres": nombres,
+                        "apellidos": apellidos,
+                        "telefono": telefono,
+                        "delegacion": delegacion,
+                    },
                 )
+                fila.append(self._fijar_delegacion(vecino, delegacion))
                 cuerpo += 1
             vecinos.append(fila)
         return vecinos
+
+    @staticmethod
+    def _fijar_delegacion(vecino, delegacion):
+        """El vecino queda en la delegación que lo atiende (HU27). Un vecino demo cargado antes
+        de existir el campo se completa; nunca se cambia una delegación ya asignada."""
+        if vecino.delegacion_id is None:
+            vecino.delegacion = delegacion
+            vecino.save(update_fields=["delegacion"])
+        return vecino
 
     def _fecha(self, periodo, numero):
         """Fecha pasada dentro del período (no valida cierre de semana: es dato histórico)."""
@@ -580,7 +593,7 @@ class Command(BaseCommand):
             delegacion,
         )
         self._metas_completas(plan, periodo, delegacion, funcionarios, items)
-        vecinos = self._vecinos_completos(plan)
+        vecinos = self._vecinos_completos(plan, delegacion)
         self._juntas_completas(plan, territorios, vecinos)
         contexto = {
             "areas": areas,
@@ -613,18 +626,22 @@ class Command(BaseCommand):
                     {"valor_objetivo": Decimal(meta_demo), "unidad": "actividades"},
                 )
 
-    def _vecinos_completos(self, plan):
+    def _vecinos_completos(self, plan, delegacion):
         return [
-            self._validado(
-                "Vecinos",
-                Vecino,
-                {"rut": rut(cuerpo)},
-                {
-                    "nombres": nombres,
-                    "apellidos": apellidos,
-                    "telefono": telefono,
-                    "direccion": direccion,
-                },
+            self._fijar_delegacion(
+                self._validado(
+                    "Vecinos",
+                    Vecino,
+                    {"rut": rut(cuerpo)},
+                    {
+                        "nombres": nombres,
+                        "apellidos": apellidos,
+                        "telefono": telefono,
+                        "direccion": direccion,
+                        "delegacion": delegacion,
+                    },
+                ),
+                delegacion,
             )
             for cuerpo, nombres, apellidos, telefono, direccion in plan.vecinos
         ]
@@ -905,6 +922,9 @@ class Command(BaseCommand):
         Vecino.objects.filter(
             rut__in=ruts, actividades__isnull=True, membresias__isnull=True
         ).delete()
+        # Un vecino no demo registrado en una delegación demo no se borra: solo se suelta de ella
+        # para que la delegación (PROTECT) se pueda eliminar.
+        Vecino.objects.filter(delegacion__in=delegaciones).update(delegacion=None)
         cargos = list(CARGOS) + list(completo.CARGOS)
         Item.objects.filter(
             cargo__nombre__in=cargos, metas_delegacion__isnull=True, actividades__isnull=True
