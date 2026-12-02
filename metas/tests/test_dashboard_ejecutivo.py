@@ -190,6 +190,7 @@ class DashboardEjecutivoTests(TestCase):
             self.assertEqual(respuesta.status_code, 200)
             self.assertContains(respuesta, "Dashboard ejecutivo municipal")
             self.assertContains(respuesta, "metas/js/dashboard_ejecutivo.js")
+            self.assertContains(respuesta, "metas/js/graficos_tema.js")
             self.assertContains(respuesta, reverse("dashboard-ejecutivo"))
             self.assertNotContains(respuesta, "Ana Pérez")
 

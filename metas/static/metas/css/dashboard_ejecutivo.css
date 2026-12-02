@@ -163,3 +163,19 @@
 .grafico-rejilla .grafico-tarjeta { margin-bottom: 0; }
 .grafico-tarjeta h3 { margin: 0 0 .5rem; font-size: 1rem; color: #7f1414; }
 .grafico-caja { position: relative; height: 260px; }
+
+.grafico-caja[hidden], .grafico-vacio[hidden] { display: none; }
+.grafico-vacio { margin: 0; padding: 1.5rem 1rem; text-align: center; color: var(--gris-700); background: var(--gris-50); border: 1px dashed var(--gris-300); border-radius: 6px; }
+.actualizado { margin: .5rem 0 1rem; color: var(--gris-700); font-size: .85rem; min-height: 1.2em; }
+@media (max-width: 575px) { .grafico-caja { height: 300px; } .grafico-tarjeta { padding: .6rem .6rem; } }
+
+/* Cumplimiento global: borde y color neutros (no hay semáforo global en la API). */
+.ejecutivo-resumen { border-left-color: var(--gris-700); }
+.ejecutivo-porcentaje { color: var(--negro); }
+
+.ejecutivo-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; margin-bottom: .5rem; }
+.ejecutivo-kpi { display: grid; gap: .2rem; padding: 1rem 1.25rem; background: var(--blanco, #fff); border: 1px solid var(--gris-300); border-left: 5px solid var(--gris-700); border-radius: 6px; }
+.ejecutivo-kpi[hidden], .ejecutivo-kpis[hidden] { display: none; }
+.kpi-etiqueta { color: var(--gris-700); font-size: .9rem; font-weight: 700; }
+.kpi-valor { font-size: 1.9rem; color: var(--negro); }
+.kpi-nota { color: var(--gris-700); font-size: .8rem; }
