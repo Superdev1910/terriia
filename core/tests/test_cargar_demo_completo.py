@@ -237,6 +237,16 @@ class CargaCompletaTests(BaseCargaCompleta):
         self.assertLessEqual(min(valores), 10)
         self.assertEqual(max(valores), 120)
 
+    def test_cada_vecino_demo_queda_en_su_delegacion(self):
+        """HU27: el vecino es de la delegación que lo atiende; sus juntas y actividades, también."""
+        demo = Vecino.objects.filter(delegacion__codigo__startswith="DEMO")
+        self.assertEqual(Vecino.objects.filter(rut__startswith="181", delegacion=None).count(), 0)
+        for vecino in demo:
+            delegaciones = set(
+                vecino.actividades.values_list("funcionario__delegacion_id", flat=True)
+            ) | set(vecino.membresias.values_list("junta__territorio__delegacion_id", flat=True))
+            self.assertLessEqual(delegaciones, {vecino.delegacion_id}, vecino.rut)
+
     def test_el_modo_basico_sigue_igual_y_convive(self):
         self.assertEqual(
             Funcionario.objects.filter(identificador_inst__startswith="DEMO-FUN").count(), 3
@@ -257,6 +267,13 @@ class ReinicioCompletoTests(BaseCargaCompleta):
         territorio = Territorio.objects.create(delegacion=delegacion, nombre="Sector real")
         vecino = Vecino.objects.create(rut="12345678-5", nombres="Real", apellidos="Vecino")
         self.cargar("--completo")
+        # Vecino no demo registrado en una delegación demo: el reset no lo borra, solo lo suelta.
+        en_demo = Vecino.objects.create(
+            rut="9876543-3",
+            nombres="Ajeno",
+            apellidos="En demo",
+            delegacion=Delegacion.objects.get(codigo="DEMOCEN"),
+        )
         self.assertGreater(len(self.archivos_media()), 0)
         previos = self.conteos()
         ids_previos = set(Actividad.objects.values_list("pk", flat=True))
@@ -284,6 +301,8 @@ class ReinicioCompletoTests(BaseCargaCompleta):
         self.assertTrue(Delegacion.objects.filter(pk=delegacion.pk).exists())
         self.assertTrue(Territorio.objects.filter(pk=territorio.pk).exists())
         self.assertTrue(Vecino.objects.filter(pk=vecino.pk).exists())
+        en_demo.refresh_from_db()
+        self.assertIsNone(en_demo.delegacion_id)
 
         self.cargar("--completo", "--reset")  # recarga: mismos conteos y sin ids repetidos
         posteriores = self.conteos()
