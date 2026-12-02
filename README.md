@@ -248,6 +248,26 @@ No usar en producción real: crea usuarios y datos ficticios (correos `@terriia.
 3. Todos los usuarios demo (administrador, jefe de delegaciones, alcaldesa, delegado, encargado de área y 3 funcionarios) usan la clave de `DEMO_CLAVE`. Los dashboards quedan con semáforo verde, ámbar y rojo.
 4. `python manage.py cargar_demo --borrar` borra solo los datos demo y los vuelve a cargar.
 
+#### Carga completa de demostración (`--completo`)
+
+Para revisar pantallas y dashboards con un trimestre completo (datos de la Matriz SGR; ver
+[docs/datos-semilla-matriz-sgr.md](docs/datos-semilla-matriz-sgr.md)):
+
+```
+python manage.py cargar_demo --completo           # carga lo básico + 6 delegaciones; repetirlo no duplica
+python manage.py cargar_demo --completo --reset   # borra todo lo demo (y los archivos de evidencia demo) y recarga
+```
+
+- `DEMO_CLAVE` va en el `.env` (nunca en el código ni en el repositorio). El comando no la imprime.
+- Crea el período cerrado 01-07-2026 a 30-09-2026, 6 delegaciones `... (demo)` (códigos `DEMOCEN`, `DEMOCOM`, `DEMOANT`,
+  `DEMOAVM`, `DEMORUR`, `DEMOPAM`), sus cargos, ítems, metas, vecinos, juntas y 40 a 80 actividades por delegación
+  (todas ficticias, con semáforo verde, ámbar y rojo). En los dashboards elige ese período; el vigente sigue siendo el del modo básico.
+- Usuarios (todos `@terriia.test`, clave de `DEMO_CLAVE`): `delegado.<delegación>.demo` (Delegado territorial),
+  `encargado.<delegación>.demo` (Encargado de área) y, con rol Funcionario, `<cargo>.<delegación>.demo` donde `<cargo>` es
+  `apoyo`, `territorial1`, `territorial2`, `gestor1`, `gestor2`, `planificacion` o `diserco`, y `<delegación>` es `centro`,
+  `companias`, `laantena`, `avdelmar`, `rural` o `lapampa`. Los usuarios globales son los del modo básico (`admin.demo`, `jefe.demo`, `alcaldesa.demo`).
+- Solo para SQLite local o ambientes de demostración. **Nunca** en producción ni en el MySQL/MariaDB municipal.
+
 ## Más documentación
 
 - [docs/LEEME-modelo-datos.md](docs/LEEME-modelo-datos.md): reglas del modelo de datos (SQL v2.4, deltas v2.5 y v2.6).

@@ -10,54 +10,66 @@
   const detalle = document.getElementById('detalleDelegaciones');
   let opcionesCargadas = false;
 
-  const COLOR_SEMAFORO = { verde: '#176b35', ambar: '#8a5700', rojo: '#a00000' };
-  const ROJO_INST = '#B71C1C';
+  const TG = window.TerriiaGraficos;
   const graficos = {};
-
-  function dibujar(id, config) {
-    if (graficos[id]) graficos[id].destroy();
-    graficos[id] = new Chart(document.getElementById(id), config);
-  }
+  const TEXTO_SIN_APROBADAS = 'Aún no hay actividades aprobadas en este período';
 
   function renderGraficos(r) {
+    if (!TG) return;
     const panel = document.getElementById('graficosEjecutivo');
-    if (typeof Chart === 'undefined') { panel.hidden = true; return; }
-    panel.hidden = false;
-    const base = { responsive: true, maintainAspectRatio: false };
+    const sinChart = typeof Chart === 'undefined' || !TG;
+    const num = (v) => Number(v).toLocaleString('es-CL', { maximumFractionDigits: 2 });
+
+    // Cumplimiento por delegación (semáforo según la API).
     const dels = r.delegaciones;
-    dibujar('graficoCumplimiento', {
-      type: 'bar',
-      data: {
-        labels: dels.map((d) => d.codigo),
-        datasets: [
-          { label: 'Cumplimiento (%)', data: dels.map((d) => Number(d.cumplimiento_pct)),
-            backgroundColor: dels.map((d) => COLOR_SEMAFORO[d.color_semaforo] || ROJO_INST), order: 2 },
-          { type: 'line', label: 'Esperado al día (%)', order: 1,
-            data: dels.map(() => Number(r.porcentaje_esperado)),
-            borderColor: '#333', borderDash: [6, 4], pointRadius: 0, fill: false },
-        ],
-      },
-      options: { ...base, scales: { y: { beginAtZero: true, ticks: { callback: (v) => `${v}%` } } } },
-    });
+    const cvCump = document.getElementById('graficoCumplimiento');
+    TG.tablaResumen(cvCump, 'Cumplimiento por delegación', ['Delegación', 'Cumplimiento', 'Semáforo'],
+      dels.map((d) => [`${d.codigo} · ${d.nombre}`, TG.fmtPct(d.cumplimiento_pct), d.color_semaforo]));
+    const hayCump = dels.length > 0 && dels.some((d) => Number(d.cumplimiento_pct) > 0);
+    if (!sinChart && TG.vacio(cvCump, hayCump, dels.length ? TEXTO_SIN_APROBADAS : 'No hay delegaciones para mostrar.')) {
+      const datasets = TG.datasetsCumplimiento({
+        etiqueta: 'Cumplimiento', valores: dels.map((d) => Number(d.cumplimiento_pct)),
+        colorBarras: dels.map((d) => TG.colorSemaforo(d.color_semaforo)),
+        detalles: dels.map((d) => `${d.codigo} · ${d.nombre}: ${TG.fmtPct(d.cumplimiento_pct)}`),
+        esperado: Number(r.porcentaje_esperado),
+      });
+      graficos.cumplimiento = TG.crearOActualizar(graficos.cumplimiento, cvCump, {
+        type: 'bar', data: { labels: dels.map((d) => d.codigo), datasets }, options: TG.opcionesBarras({ porcentaje: true }),
+      });
+    }
+
+    // Solicitudes por estado.
     const estados = r.volumen_global.por_estado;
-    dibujar('graficoEstados', {
-      type: 'doughnut',
-      data: {
-        labels: estados.map((e) => e.etiqueta),
-        datasets: [{ data: estados.map((e) => Number(e.cantidad)),
-          backgroundColor: ['#B71C1C', '#8a5700', '#176b35', '#555', '#999', '#d98c8c'] }],
-      },
-      options: { ...base, plugins: { legend: { position: 'bottom' } } },
-    });
+    const cvEst = document.getElementById('graficoEstados');
+    const totalEst = estados.reduce((a, e) => a + Number(e.cantidad), 0);
+    TG.tablaResumen(cvEst, 'Solicitudes por estado', ['Estado', 'Cantidad', '% del total'],
+      estados.map((e) => [e.etiqueta, num(e.cantidad), TG.fmtPct(totalEst ? (Number(e.cantidad) / totalEst) * 100 : 0)]));
+    if (!sinChart && TG.vacio(cvEst, totalEst > 0, 'Aún no hay solicitudes en este período')) {
+      const datasets = [{ data: estados.map((e) => Number(e.cantidad)), backgroundColor: TG.paleta(estados.length) }];
+      graficos.estados = TG.crearOActualizar(graficos.estados, cvEst, {
+        type: 'doughnut', data: { labels: estados.map((e) => e.etiqueta), datasets }, options: TG.opcionesTorta(),
+      });
+    }
+
+    // Solicitudes por área.
     const areas = r.volumen_global.por_area.filter((a) => a.clave || a.cantidad);
-    dibujar('graficoAreas', {
-      type: 'bar',
-      data: {
-        labels: areas.map((a) => a.etiqueta),
-        datasets: [{ label: 'Solicitudes', data: areas.map((a) => Number(a.cantidad)), backgroundColor: ROJO_INST }],
-      },
-      options: { ...base, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } } } },
-    });
+    const cvAreas = document.getElementById('graficoAreas');
+    const totalAreas = areas.reduce((a, e) => a + Number(e.cantidad), 0);
+    TG.tablaResumen(cvAreas, 'Solicitudes por área', ['Área', 'Cantidad', '% del total'],
+      areas.map((a) => [a.etiqueta, num(a.cantidad), TG.fmtPct(totalAreas ? (Number(a.cantidad) / totalAreas) * 100 : 0)]));
+    if (!sinChart && TG.vacio(cvAreas, totalAreas > 0, 'Aún no hay solicitudes en este período')) {
+      const opciones = TG.opcionesBarras({ porcentaje: false, leyenda: false });
+      opciones.plugins.tooltip.callbacks.label = (item) => {
+        const p = totalAreas ? (Number(item.parsed.y) / totalAreas) * 100 : 0;
+        return `${num(item.parsed.y)} · ${TG.fmtPct(p)} del total`;
+      };
+      const datasets = [{ type: 'bar', label: 'Solicitudes', data: areas.map((a) => Number(a.cantidad)),
+        backgroundColor: TG.colores().rojo, mostrarValor: true, formatoValor: (v) => num(v) }];
+      graficos.areas = TG.crearOActualizar(graficos.areas, cvAreas, {
+        type: 'bar', data: { labels: areas.map((a) => a.etiqueta), datasets }, options: opciones,
+      });
+    }
+    panel.hidden = false;
   }
 
   function esc(valor) {
@@ -143,7 +155,51 @@
     filas.append(fila);
   }
 
-  async function cargarDashboard() {
+  /* Aprobadas / pendientes de verificación: se leen de /api/actividades/ (campo `count`). Esa API no
+     filtra por delegación, así que con un filtro de delegación activo las tarjetas se ocultan, y si el
+     rol no tiene acceso (403) o hay error, se ocultan sin afectar el resto de la pantalla. */
+  const kpis = document.getElementById('kpisEjecutivo');
+  async function contarActividades(estadoVerificacion, periodoApi) {
+    const q = new URLSearchParams({
+      estado_verificacion: estadoVerificacion,
+      desde: periodoApi.fecha_inicio,
+      hasta: periodoApi.fecha_termino,
+      page_size: '1',
+    });
+    const resp = await fetch(`/api/actividades/?${q.toString()}`, {
+      credentials: 'same-origin', headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) throw new Error('sin acceso');
+    const datos = await resp.json();
+    if (typeof datos.count !== 'number') throw new Error('respuesta inesperada');
+    return datos.count;
+  }
+
+  async function cargarKpis(periodoApi, ficha) {
+    const tarjetas = [
+      ['kpiAprobadas', 'aprobada'],
+      ['kpiPendientes', 'pendiente'],
+    ];
+    if (filtro.value) { kpis.hidden = true; return; }
+    const resultados = await Promise.all(tarjetas.map(async ([id, estadoVer]) => {
+      try { return [id, await contarActividades(estadoVer, periodoApi)]; } catch (e) { return [id, null]; }
+    }));
+    if (ficha !== fichaCarga) return;
+    let alguna = false;
+    resultados.forEach(([id, cantidad]) => {
+      const tarjeta = document.getElementById(id);
+      tarjeta.hidden = cantidad === null;
+      if (cantidad !== null) {
+        alguna = true;
+        tarjeta.querySelector('.kpi-valor').textContent = cantidad.toLocaleString('es-CL');
+      }
+    });
+    kpis.hidden = !alguna;
+  }
+
+  let fichaCarga = 0; // descarta respuestas viejas si cambia el filtro mientras se carga
+  async function cargarDashboard(silencioso) {
+    const ficha = ++fichaCarga;
     try {
       const respuesta = await fetch(urlConsulta(), {
         headers: { Accept: 'application/json' },
@@ -152,6 +208,7 @@
       if (!respuesta.ok) {
         throw new Error(resultado.detail || resultado.error || 'No se pudo cargar el dashboard.');
       }
+      if (ficha !== fichaCarga) return false;
 
       porcentajeGlobal.textContent = porcentaje(resultado.cumplimiento_global_pct);
       porcentajeEsperado.textContent = `Esperado al día: ${porcentaje(resultado.porcentaje_esperado)}`;
@@ -164,13 +221,20 @@
       mensaje.textContent = resultado.delegaciones.length
         ? ''
         : 'No hay delegaciones para mostrar.';
+      cargarKpis(resultado.periodo, ficha);
+      return true;
     } catch (error) {
+      if (ficha !== fichaCarga || silencioso) return false; // al refrescar se conserva lo último mostrado
       mensaje.textContent = error.message || 'No se pudo cargar el dashboard ejecutivo.';
       porcentajeGlobal.textContent = '—';
       porcentajeEsperado.textContent = '';
+      return false;
     }
   }
 
-  filtro.addEventListener('change', cargarDashboard);
-  cargarDashboard();
+  const refresco = TG
+    ? TG.refrescar({ cargar: () => cargarDashboard(true), etiqueta: document.getElementById('actualizadoEjecutivo') })
+    : null;
+  filtro.addEventListener('change', async () => { if (await cargarDashboard() && refresco) refresco.marcar(); });
+  cargarDashboard().then((ok) => { if (ok && refresco) refresco.marcar(); });
 })();
